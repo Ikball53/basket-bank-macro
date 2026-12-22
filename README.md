@@ -47,6 +47,9 @@ export RACE_COMMIT8=<first 8 chars of the entry commit>
 python3 strategy.py --dry-run   # print the tranche plan, place nothing
 python3 strategy.py --status    # account, positions, window, bot state
 python3 strategy.py --step      # one decision tick (cron-friendly)
+python3 strategy.py --flatten   # manual bank: sell all crypto positions
+                                # in <=$2,500 chunks, mark banked, no re-enter
+python3 strategy.py --self-test # offline checks, no network or key needed
 python3 strategy.py             # loop ticks until banked or stopped
 ```
 

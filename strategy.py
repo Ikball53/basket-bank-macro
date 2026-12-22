@@ -25,6 +25,8 @@ Usage:
     python3 strategy.py --dry-run   # plan only, place no orders
     python3 strategy.py --status    # print account / positions / state
     python3 strategy.py --step      # one decision tick (cron-friendly)
+    python3 strategy.py --flatten   # manual bank: sell all, never re-enter
+    python3 strategy.py --self-test # offline checks, no network or key
     python3 strategy.py             # loop ticks until banked or stopped
 """
 
@@ -257,6 +259,125 @@ def flatten(client, state, reason):
     return state
 
 
+def bank_triggered(basket_return):
+    """True once basket return reaches the +0.70% bank target."""
+    return basket_return >= BANK_TARGET
+
+
+def stop_triggered(drawdown):
+    """True once equity drawdown from peak reaches the hard stop."""
+    return drawdown >= HARD_STOP_DRAWDOWN
+
+
+def sell_chunks(value_usd):
+    """Split a position value into sell chunks of at most $2,500."""
+    chunks = []
+    remaining = float(value_usd)
+    while remaining > 0.01:
+        chunk = min(MAX_ORDER_USD, remaining)
+        chunks.append(round(chunk, 2))
+        remaining -= chunk
+    return chunks
+
+
+def position_value_usd(row):
+    """Best-known USD value of a position row, or None if unknown.
+
+    Prefers a reported market value; falls back to qty x price when
+    both are present, so manual flatten still works on qty-only rows.
+    """
+    for key in ("market_value", "value_usd", "notional_usd", "current_value"):
+        value = row.get(key)
+        if isinstance(value, (int, float)) and value > 0:
+            return float(value)
+    qty = next((row[k] for k in ("qty", "quantity", "shares")
+                if isinstance(row.get(k), (int, float))), None)
+    price = next((row[k] for k in ("price", "current_price", "mark_price",
+                                   "avg_price", "average_price")
+                  if isinstance(row.get(k), (int, float))), None)
+    if qty is not None and price is not None and qty > 0 and price > 0:
+        return float(qty) * float(price)
+    return None
+
+
+def manual_flatten(client, state):
+    """Manual bank/flatten for hourly race management.
+
+    Sells every open crypto position in <=$2,500 chunks (same
+    mf1.<RACE_COMMIT8>.<n> tagging + persisted counter via
+    place_market_order), marks state banked so the bot never
+    re-enters, and prints equity before/after.
+    """
+    before = equity_of(client.account())
+    print(f"Manual flatten: equity before ${before:,.2f}"
+          if before is not None else "Manual flatten: equity before unknown")
+    rows = position_rows(client.positions())
+    sold = 0
+    for row in rows:
+        asset_class = row.get("asset_class")
+        if asset_class is not None and str(asset_class).lower() != ASSET_CLASS:
+            continue
+        symbol = row.get("symbol") or row.get("asset")
+        value = position_value_usd(row)
+        if not symbol or value is None:
+            print(f"  skip {symbol or row}: quantity/value unknown, cannot size sell")
+            continue
+        for chunk in sell_chunks(value):
+            client.place_market_order(symbol, "sell", chunk)
+            state["fills"] += 1
+            sold += 1
+    state["banked"] = True
+    save_state(state)
+    after = equity_of(client.account())
+    print(f"Manual flatten done: {sold} sell order(s), state banked (no re-enter); "
+          f"equity after ${after:,.2f}" if after is not None
+          else f"Manual flatten done: {sold} sell order(s), state banked (no re-enter); "
+               "equity after unknown")
+    return state
+
+
+def self_test():
+    """Offline synthetic checks: tranche planning + bank/stop logic.
+
+    No network, no API key, no state files touched. Prints PASS/FAIL
+    per check and returns 0 only if every check passes.
+    """
+    checks = []
+
+    def check(name, ok):
+        checks.append(ok)
+        print(f"{'PASS' if ok else 'FAIL'}: {name}")
+
+    deployable, tranches = plan_tranches(100_000.0)
+    check("deployable is 85% of equity", abs(deployable - 85_000.0) < 0.01)
+    check("every tranche <= $2,500", all(c <= MAX_ORDER_USD for _, c in tranches))
+    check("tranche total ~= deployable",
+          abs(sum(c for _, c in tranches) - deployable) < 1.0)
+    check("at least 10 tranches (fill shape)", len(tranches) >= 10)
+    for symbol, weight in BASKET.items():
+        got = sum(c for s, c in tranches if s == symbol)
+        check(f"{symbol} weight {weight:.0%}",
+              abs(got - deployable * weight) < 1.0)
+    check("small equity still plans", plan_tranches(1_000.0)[1] != [])
+    check("bank triggers at +0.70%", bank_triggered(0.0070))
+    check("bank does not trigger at +0.69%", not bank_triggered(0.0069))
+    check("bank does not trigger when negative", not bank_triggered(-0.02))
+    check("hard stop triggers at 1.2% drawdown", stop_triggered(0.012))
+    check("hard stop does not trigger at 1.1%", not stop_triggered(0.011))
+    check("sell chunks cap at $2,500",
+          sell_chunks(6_000.0) == [2500.0, 2500.0, 1000.0])
+    check("sell chunks cover full value",
+          abs(sum(sell_chunks(12_345.67)) - 12_345.67) < 0.02)
+    check("qty x price value fallback",
+          position_value_usd({"qty": 0.5, "price": 60_000.0}) == 30_000.0)
+    check("unknown value returns None",
+          position_value_usd({"symbol": "BTC-USD"}) is None)
+
+    print(f"self-test: {'PASS' if all(checks) else 'FAIL'} "
+          f"({sum(checks)}/{len(checks)} checks)")
+    return 0 if all(checks) else 1
+
+
 # --------------------------------------------------------------------------
 # One decision tick
 # --------------------------------------------------------------------------
@@ -300,14 +421,14 @@ def step(client, state):
           f"({basket_return:+.3%} of deployed) | drawdown {drawdown:.3%} | "
           f"fills {state['fills']}")
 
-    if basket_return >= BANK_TARGET:
+    if bank_triggered(basket_return):
         flatten(client, state, f"bank target hit at {basket_return:+.3%}")
         state["banked"] = True
         save_state(state)
         print("Banked. Cash from here to the close.")
         return False
 
-    if drawdown >= HARD_STOP_DRAWDOWN:
+    if stop_triggered(drawdown):
         flatten(client, state, f"hard stop: {drawdown:.3%} drawdown from peak")
         state["stopped"] = True
         save_state(state)
@@ -338,7 +459,14 @@ def main(argv=None):
                         help="print account, positions, window and state")
     parser.add_argument("--step", action="store_true",
                         help="run a single decision tick and exit")
+    parser.add_argument("--flatten", action="store_true",
+                        help="manual bank: sell all crypto positions, never re-enter")
+    parser.add_argument("--self-test", action="store_true",
+                        help="offline synthetic checks (no network or key)")
     args = parser.parse_args(argv)
+
+    if args.self_test:
+        return self_test()
 
     api_key = os.environ.get("CT_API_KEY", "")
     if not api_key and not args.dry_run:
@@ -350,6 +478,10 @@ def main(argv=None):
 
     if args.status:
         show_status(client, state)
+        return 0
+
+    if args.flatten:
+        manual_flatten(client, state)
         return 0
 
     if args.dry_run and state["deployed_usd"] == 0:
