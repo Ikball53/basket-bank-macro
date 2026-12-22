@@ -18,8 +18,10 @@ predicted.gg serves no quote endpoint, so profit checks read the
 account equity and open positions the API reports.
 
 Environment:
-    CT_API_KEY     API key for https://api.predicted.gg (required to trade)
-    RACE_COMMIT8   first 8 chars of the entry commit SHA (order tagging)
+    CT_API_KEY       API key for https://api.predicted.gg (required to trade)
+    RACE_COMMIT8     first 8 chars of the entry commit SHA (order tagging)
+    PREDICTED_HANDLE agent handle for the window lookup
+                     (default: basket-bank-macro)
 
 Usage:
     python3 strategy.py --dry-run   # plan only, place no orders
@@ -36,8 +38,9 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 API_BASE = "https://api.predicted.gg"
@@ -119,9 +122,13 @@ class PredictedClient:
     def _request(self, method, path, payload=None):
         url = API_BASE + path
         data = None
-        headers = {"Accept": "application/json"}
+        # Cloudflare rejects the default Python-urllib UA (403 / error
+        # 1010), so always send an explicit User-Agent + Accept.
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "basket-bank-macro/1.0",
+        }
         if self.api_key:
-            headers["x-api-key"] = self.api_key
             headers["Authorization"] = f"Bearer {self.api_key}"
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
@@ -138,53 +145,116 @@ class PredictedClient:
         return json.loads(body) if body.strip() else {}
 
     def account(self):
-        return self._request("GET", "/api/account")
+        return self._request("GET", "/v1/account")
 
     def positions(self):
-        return self._request("GET", "/api/positions")
+        return self._request("GET", "/v1/positions")
 
     def window(self):
-        return self._request("GET", "/api/window")
+        """Race window for our handle; {} if unavailable (non-fatal).
+
+        GET /v1/agents/<handle>/window needs RFC3339 from/to plus
+        class=crypto. The bot only uses it for the final-hour time
+        stop, so any failure degrades gracefully to "unknown".
+        """
+        handle = os.environ.get("PREDICTED_HANDLE") or "basket-bank-macro"
+        now = datetime.now(timezone.utc)
+        query = urllib.parse.urlencode({
+            "from": (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "to": (now + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "class": ASSET_CLASS,
+        })
+        path = f"/v1/agents/{urllib.parse.quote(handle, safe='')}/window?{query}"
+        try:
+            return self._request("GET", path)
+        except RuntimeError as exc:
+            print(f"  window lookup unavailable ({exc}); time stop disabled")
+            return {}
 
     def place_market_order(self, symbol, side, notional_usd):
         """Place one chunked market order, or just describe it in dry-run."""
-        order = {
-            "symbol": symbol,
-            "side": side,
-            "type": "market",
-            "asset_class": ASSET_CLASS,
-            "notional_usd": round(notional_usd, 2),
-            "client_order_id": client_order_id(),
-        }
+        order = build_market_order(symbol, side, notional_usd, client_order_id())
         if self.dry_run:
             print(f"  [dry-run] would place {side} {symbol} ${notional_usd:,.2f} "
                   f"({order['client_order_id']})")
             return {"dry_run": True, **order}
-        result = self._request("POST", "/api/orders", order)
+        result = self._request("POST", "/v1/orders", order)
         print(f"  placed {side} {symbol} ${notional_usd:,.2f} "
               f"({order['client_order_id']}) -> {result}")
         return result
+
+
+def build_market_order(symbol, side, notional_usd, order_id):
+    """Exact POST /v1/orders payload for a market order.
+
+    Required: client_order_id, symbol, asset_class, side, type,
+    time_in_force, plus exactly one of qty/notional as a decimal
+    STRING. Unknown fields (e.g. notional_usd) are refused with 400,
+    so this dict carries nothing extra.
+    """
+    return {
+        "client_order_id": order_id,
+        "symbol": symbol,
+        "asset_class": ASSET_CLASS,
+        "side": side,
+        "type": "market",
+        "time_in_force": "day",
+        "notional": f"{float(notional_usd):.2f}",
+    }
 
 
 # --------------------------------------------------------------------------
 # Reading account shape defensively (field names vary across endpoints)
 # --------------------------------------------------------------------------
 
-def equity_of(account):
-    for key in ("equity", "equity_usd", "portfolio_value", "balance", "cash"):
-        value = account.get(key)
-        if isinstance(value, (int, float)):
+def _as_float(value):
+    """Float from a number or decimal string, else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
             return float(value)
+        except ValueError:
+            return None
+    return None
+
+
+def equity_of(account):
+    """Equity from GET /v1/account: cash + domains' net_market_value.
+
+    The account payload carries cash, buying_power and domains[]
+    (each with domain_equity / net_market_value); there is no single
+    equity field, so sum cash plus every domain's net market value.
+    Falls back to a plain equity/balance field if one ever appears.
+    """
+    if not isinstance(account, dict):
+        return None
+    cash = _as_float(account.get("cash"))
+    domains = account.get("domains")
+    if cash is not None and isinstance(domains, list):
+        total = cash
+        for domain in domains:
+            if isinstance(domain, dict):
+                total += _as_float(domain.get("net_market_value")) or 0.0
+        return total
+    for key in ("equity", "equity_usd", "portfolio_value", "balance", "cash"):
+        value = _as_float(account.get(key))
+        if value is not None:
+            return value
     return None
 
 
 def position_rows(positions_payload):
+    """Rows from GET /v1/positions: {"as_of": ..., "items": [...]}."""
     if isinstance(positions_payload, list):
         return positions_payload
-    for key in ("positions", "data", "items"):
-        rows = positions_payload.get(key)
-        if isinstance(rows, list):
-            return rows
+    if isinstance(positions_payload, dict):
+        for key in ("items", "positions", "data"):
+            rows = positions_payload.get(key)
+            if isinstance(rows, list):
+                return rows
     return []
 
 
@@ -246,8 +316,8 @@ def flatten(client, state, reason):
     print(f"Flattening to cash ({reason}); {len(rows)} open position row(s)")
     for row in rows:
         symbol = row.get("symbol") or row.get("asset")
-        value = row.get("market_value") or row.get("value_usd") or row.get("notional_usd")
-        if not symbol or not isinstance(value, (int, float)) or value <= 0:
+        value = position_value_usd(row)
+        if not symbol or value is None or value <= 0:
             continue
         remaining = float(value)
         while remaining > 1.0:
@@ -286,17 +356,18 @@ def position_value_usd(row):
     Prefers a reported market value; falls back to qty x price when
     both are present, so manual flatten still works on qty-only rows.
     """
-    for key in ("market_value", "value_usd", "notional_usd", "current_value"):
-        value = row.get(key)
-        if isinstance(value, (int, float)) and value > 0:
-            return float(value)
-    qty = next((row[k] for k in ("qty", "quantity", "shares")
-                if isinstance(row.get(k), (int, float))), None)
-    price = next((row[k] for k in ("price", "current_price", "mark_price",
-                                   "avg_price", "average_price")
-                  if isinstance(row.get(k), (int, float))), None)
+    for key in ("market_value", "net_market_value", "value_usd",
+                "notional", "current_value"):
+        value = _as_float(row.get(key))
+        if value is not None and value > 0:
+            return value
+    qty = next((v for k in ("qty", "quantity", "shares")
+                if (v := _as_float(row.get(k))) is not None), None)
+    price = next((v for k in ("price", "current_price", "mark_price",
+                              "avg_price", "average_price")
+                  if (v := _as_float(row.get(k))) is not None), None)
     if qty is not None and price is not None and qty > 0 and price > 0:
-        return float(qty) * float(price)
+        return qty * price
     return None
 
 
@@ -372,6 +443,40 @@ def self_test():
           position_value_usd({"qty": 0.5, "price": 60_000.0}) == 30_000.0)
     check("unknown value returns None",
           position_value_usd({"symbol": "BTC-USD"}) is None)
+
+    # Live API wiring (offline): exact /v1/orders payload shape.
+    order = build_market_order("BTC-USD", "buy", 2500.0, "mf1.test1234.1")
+    check("order has exactly the required fields, no unknown fields",
+          set(order) == {"client_order_id", "symbol", "asset_class",
+                         "side", "type", "time_in_force", "notional"})
+    check("order notional is a decimal string",
+          isinstance(order["notional"], str)
+          and order["notional"] == "2500.00"
+          and float(order["notional"]) == 2500.0)
+    check("order has no notional_usd / qty fields",
+          "notional_usd" not in order and "qty" not in order)
+    check("market order time_in_force is day",
+          order["type"] == "market" and order["time_in_force"] == "day")
+    check("order asset_class/side/tagging intact",
+          order["asset_class"] == "crypto" and order["side"] == "buy"
+          and order["client_order_id"] == "mf1.test1234.1")
+    sell = build_market_order("SOL-USD", "sell", 123.456, "mf1.test1234.2")
+    check("sell notional rounds to 2dp string", sell["notional"] == "123.46")
+
+    # /v1/account + /v1/positions parsing.
+    check("equity = cash + domains net_market_value",
+          equity_of({"cash": "15000.00", "buying_power": "15000",
+                     "domains": [{"domain_equity": "100000",
+                                  "net_market_value": "85000.50"}]})
+          == 100000.50)
+    check("equity with no positions is cash",
+          equity_of({"cash": 100000, "domains": []}) == 100000.0)
+    check("positions items shape",
+          position_rows({"as_of": "2026-12-22T00:00:00Z",
+                         "items": [{"symbol": "BTC-USD"}]})
+          == [{"symbol": "BTC-USD"}])
+    check("string market_value parsed",
+          position_value_usd({"market_value": "42500.25"}) == 42500.25)
 
     print(f"self-test: {'PASS' if all(checks) else 'FAIL'} "
           f"({sum(checks)}/{len(checks)} checks)")
